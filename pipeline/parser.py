@@ -34,102 +34,145 @@ def parse_sitemap(xml):
     return list(rows.values())
 
 
-def page_data(html):
-    """В payload числа внутри структур указывают на индексы массива.
-
-    Строки с JavaScript не исполняются. Разворачивается только ветка data.
-    """
+def payload(html):
+    """Значения в объектах Nuxt — ссылки на индексы общей таблицы."""
     match = NUXT.search(html)
     if not match:
         raise ValueError("В HTML нет __NUXT_DATA__")
     table = json.loads(match[1])
 
-    def unwrap(i):
-        if i < 0:
+    def value(index):
+        if index is None or index < 0:
             return None
-        obj = table[i]
+        obj = table[index]
         if isinstance(obj, list) and obj and isinstance(obj[0], str):
             if obj[0] in ("ShallowReactive", "Reactive", "ShallowRef", "Ref"):
-                return unwrap(obj[1])
-            raise ValueError(f"Неизвестный тип Nuxt {obj[0]}")
+                return value(obj[1])
         return obj
 
-    def decode(i):
-        obj = unwrap(i)
-        if isinstance(obj, dict):
-            return {k: decode(v) for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [decode(v) for v in obj]
-        return obj
-
-    return [decode(i) for i in unwrap(unwrap(0)["data"]).values()]
+    data = value(value(0)["data"])
+    return value, (value(ref) for ref in data.values())
 
 
 def parse_listing(html):
-    for block in page_data(html):
-        if isinstance(block, dict) and {"items", "totalItems", "totalPages"} <= block.keys():
-            if not block["items"]:
+    value, blocks = payload(html)
+    for block in blocks:
+        if isinstance(block, dict) and {"items", "totalItems"} <= block.keys():
+            ids = value(block["items"])
+            if not ids:
                 raise ValueError("Пустая страница выдачи")
-            return block
-    raise ValueError("В каталоге нет данных пагинации")
+            return {"totalItems": value(block["totalItems"]),
+                    "slugs": [value(value(i)["slug"]) for i in ids]}
+    raise ValueError("В каталоге нет списка вин")
 
 
 def parse_card(html, slug):
-    for block in page_data(html):
-        if not isinstance(block, dict) or not block.get("wine"):
+    value, blocks = payload(html)
+
+    def name(ref):
+        return value((value(ref) or {}).get("name"))
+
+    for block in blocks:
+        if not isinstance(block, dict) or "wine" not in block:
             continue
-        wine = block["wine"]
-        if wine.get("slug") != slug:
-            raise ValueError(f"Другая карточка вместо {slug}: {wine.get('slug')}")
-        if not wine.get("title"):
-            raise ValueError("В карточке нет названия")
-        return {"wine": wine, "similarWines": block.get("similarWines") or []}
+        wine = value(block["wine"]) or {}
+        if value(wine.get("slug")) != slug or not value(wine.get("title")):
+            raise ValueError(f"Карточка не соответствует адресу: {slug}")
+
+        # Вложенные объекты раскрываем только до названия.
+        fields = ("title", "description", "alcohol", "alcoholMax",
+                  "temperature", "publicRating", "rating")
+        result = {key: value(wine[key]) for key in fields if key in wine}
+        for key in ("manufacturer", "region", "category"):
+            result[key] = name(wine.get(key))
+        for key in ("grapes", "dishes"):
+            result[key] = [name(i) for i in value(wine.get(key)) or []]
+        return result
     raise ValueError(f"Карточка {slug} не найдена")
 
 
-# Одна сессия на поток, интервал общий для всех потоков.
-DELAY = 0.6
-ATTEMPTS = 4
+ATTEMPTS = 5
 _local = threading.local()
-_lock = threading.Lock()
-_next = 0.0
+
+
+class Pace:
+    """Общий интервал между стартами запросов, без блокировки на время HTTP."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.delay = 0.05
+        self.next_start = 0.0
+        self.successes = 0
+
+    def wait(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                remaining = self.next_start - now
+                if remaining <= 0:
+                    self.next_start = now + self.delay
+                    return
+            time.sleep(remaining)
+
+    def slow_down(self, pause):
+        with self.lock:
+            now = time.monotonic()
+            # Несколько одновременных ответов 429 считаем одним эпизодом.
+            if self.next_start <= now + self.delay:
+                self.delay = min(2, self.delay * 2)
+            self.next_start = max(self.next_start, now + pause)
+            self.successes = 0
+            print(f"Пауза {pause:.1f} с, интервал {self.delay:.2f} с", flush=True)
+
+    def success(self):
+        with self.lock:
+            self.successes += 1
+            if self.successes >= 20:
+                self.delay = max(0.05, self.delay * 0.75)
+                self.successes = 0
+
+
+pace = Pace()
 
 
 def get(url, parse):
     import requests
+    from urllib3.util.retry import Retry
+    from urllib3.exceptions import InvalidHeader
 
-    global _next
     if url not in (BASE, SITEMAP) and not LINK.fullmatch(url):
         raise ValueError(f"Вне каталога: {url}")
     if not hasattr(_local, "session"):
         _local.session = requests.Session()
         _local.session.headers["User-Agent"] = "WineCatalogStudy/1.0"
     for attempt in range(ATTEMPTS):
-        with _lock:
-            time.sleep(max(0, _next - time.monotonic()))
-            _next = time.monotonic() + DELAY
+        pace.wait()
         pause = 2 ** attempt
         try:
-            response = _local.session.get(url, timeout=30, allow_redirects=False)
-            if response.status_code in (429, 503):
-                from urllib3.util.retry import Retry
-                pause = max(pause, Retry().get_retry_after(response) or 0)
-                with _lock:
-                    _next = max(_next, time.monotonic() + pause)
+            response = _local.session.get(url, timeout=(8, 15), allow_redirects=False)
             response.raise_for_status()
             if response.status_code != 200:
                 raise ValueError(f"HTTP {response.status_code} для {url}")
-            return parse(response.content.decode("utf-8-sig"))
+            result = parse(response.content.decode("utf-8-sig"))
+            pace.success()
+            return result
         except requests.exceptions.SSLError:
             raise
         except (requests.RequestException, ValueError, ElementTree.ParseError) as exc:
-            if isinstance(exc, requests.HTTPError) and exc.response.status_code not in (
-                408, 429, 500, 502, 503, 504
-            ):
-                raise
+            if isinstance(exc, requests.HTTPError):
+                if exc.response.status_code not in (408, 429, 500, 502, 503, 504):
+                    raise
+                try:
+                    pause = max(pause, Retry().get_retry_after(exc.response) or 0)
+                except InvalidHeader:
+                    pass
+                pace.slow_down(pause)
+            elif isinstance(exc, requests.RequestException):
+                pace.slow_down(pause)
+            elif attempt + 1 < ATTEMPTS:
+                # Отдельная некорректная карточка не задерживает остальные.
+                time.sleep(pause)
             if attempt + 1 == ATTEMPTS:
                 raise
-            time.sleep(pause)
 
 
 def catalog():
@@ -137,14 +180,12 @@ def catalog():
     sites = get(SITEMAP, parse_sitemap)
     known = {site["slug"] for site in sites}
     if len(known) != listing["totalItems"] or any(
-        item["slug"] not in known for item in listing["items"]
+        slug not in known for slug in listing["slugs"]
     ):
         raise ValueError("Счётчик или первая страница не совпадают с картой вин")
     return sites
 
 
 def download(site):
-    from datetime import datetime, timezone
-
-    card = get(site["url"], lambda html: parse_card(html, site["slug"]))
-    return {"source": site, "fetched_at": datetime.now(timezone.utc).isoformat(), **card}
+    wine = get(site["url"], lambda html: parse_card(html, site["slug"]))
+    return {"source": site, "wine": wine}

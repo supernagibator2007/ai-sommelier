@@ -2,6 +2,7 @@
 import argparse
 import json
 import sys
+from time import monotonic
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from .parser import catalog, download
 from .transform import project
 
 DATA = Path(__file__).resolve().parents[1] / "data"
-WORKERS = 3
+WORKERS = 6
 
 
 def read_rows(path, *, journal=False):
@@ -23,6 +24,8 @@ def read_rows(path, *, journal=False):
                 file.truncate(file.tell() - len(line))
                 break
             row = json.loads(line)
+            if "similarWines" in row or "fetched_at" in row:
+                raise ValueError("Кэш старой версии. Для обновления используйте --refresh.")
             slug = row["source"]["slug"]
             if slug in rows and not journal:
                 raise ValueError(f"Повторный slug: {slug}")
@@ -42,6 +45,7 @@ def write(path, chunks):
 
 
 def sync(directory, refresh=False):
+    print("Проверяю каталог и кэш…", flush=True)
     sites = catalog()
     directory.mkdir(parents=True, exist_ok=True)
     raw = directory / "raw_wines.jsonl"
@@ -52,6 +56,7 @@ def sync(directory, refresh=False):
     saved.update(read_rows(journal, journal=True))
     pending = [s for s in sites if saved.get(s["slug"], {}).get("source") != s]
     print(f"Всего {len(sites)}, загрузить {len(pending)}", flush=True)
+    started = monotonic()
     errors = 0
     pool = ThreadPoolExecutor(WORKERS)
     try:
@@ -68,8 +73,9 @@ def sync(directory, refresh=False):
                 log.write(line_for(row))
                 log.flush()
                 saved[row["source"]["slug"]] = row
-                if n % 50 == 0:
-                    print(f"{n}/{len(pending)}", flush=True)
+                if n == 1 or n % 20 == 0 or n == len(pending):
+                    rate = (n - errors) / max(monotonic() - started, 0.001)
+                    print(f"{n}/{len(pending)} · {rate:.1f} карточек/с · ошибок {errors}", flush=True)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
     if errors:

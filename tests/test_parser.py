@@ -39,8 +39,7 @@ def sitemap(slugs):
 
 
 def raw():
-    return {"source": parse_sitemap(sitemap(["a"]))[0], "fetched_at": "2026-01-01",
-            **parse_card(card("a"), "a")}
+    return {"source": parse_sitemap(sitemap(["a"]))[0], "wine": parse_card(card("a"), "a")}
 
 
 class ParserTests(unittest.TestCase):
@@ -63,13 +62,13 @@ class ParserTests(unittest.TestCase):
 
     def test_projection(self):
         row = project(raw())
-        self.assertEqual(row["category"], "Красное сухое")
+        self.assertNotIn("category", row)
         self.assertEqual(row["color"], "красное")
         self.assertEqual(row["sweetness"], "сухое")
-        self.assertEqual(row["year_in_title"], 2023)
+        self.assertEqual(len(row), 17)
         self.assertIsNone(row["user_rating"])
         self.assertEqual(row["food_pairings"], ["Ягоды"])
-        self.assertEqual(row["similar_wines"], ["similar"])
+        self.assertNotIn("similar_wines", row)
         self.assertEqual(row["alcohol_max"], 12)
 
     def test_ratings_are_separate(self):
@@ -89,16 +88,15 @@ class ParserTests(unittest.TestCase):
         row = project(r)
         self.assertIsNone(row["alcohol_min"])
         self.assertIsNone(row["serving_temp_min"])
-        self.assertEqual(row["quality_flags"], ["invalid_alcohol", "invalid_temperature"])
+        self.assertNotIn("quality_flags", row)
         self.assertEqual(r["wine"]["alcohol"], 135)
 
-    def test_technology_keeps_full_text(self):
-        r = raw()
-        text = "Аромат ягод.\n\nТехнология производства: дуб."
-        r["wine"]["description"] = text
-        self.assertEqual(project(r)["production_technology"], "дуб.")
-        self.assertEqual(project(r)["description"], text)
-
+    def test_skip_unrelated_references(self):
+        html = card("a").replace('"similarWines": 15', '"similarWines": 999999')
+        html = html.replace('"title": 7', '"title": 7, "image": 999999, "color": 999999')
+        wine = parse_card(html, "a")
+        self.assertEqual(wine["title"], "Красное 2023")
+        self.assertFalse({"image", "similarWines", "color"} & wine.keys())
 
 
 @patch("pipeline.collect.catalog")
@@ -110,7 +108,7 @@ class SyncTests(unittest.TestCase):
 
         def result(site):
             slug = site["slug"]
-            return {"source": site, "fetched_at": "test", **parse_card(card(slug), slug)}
+            return {"source": site, "wine": parse_card(card(slug), slug)}
 
         def fail_b(site):
             if site["slug"] == "b":
@@ -137,6 +135,9 @@ class SyncTests(unittest.TestCase):
             sites[0]["lastmod"] = "changed"
             sync(d)
             download.assert_called_once_with(sites[0])
+            # lastmod влияет на перезагрузку, но отсутствует в выгрузке.
+            build(d, verify=True)
+            (d / "wines.json").write_text("[]", encoding="utf-8")
             with self.assertRaises(ValueError):
                 build(d, verify=True)
             build(d)

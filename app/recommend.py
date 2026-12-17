@@ -3,10 +3,12 @@ import argparse
 import json
 from decimal import Decimal
 from functools import lru_cache
+from uuid import UUID
 
 from .embeddings import DIMENSIONS, embed, query_text
 from .llm import ROOT, Query, parse_query
 from .ranking import rank
+from .personalization import load_profile
 
 SOURCE = " FROM wines w LEFT JOIN wine_offers o ON o.wine_slug = w.slug "
 FIELDS = """
@@ -86,7 +88,7 @@ def alternatives(conn, conditions, params):
     return result
 
 
-def recommend(engine, query: Query, limit=3):
+def recommend(engine, query: Query, limit=3, *, user_id=None):
     if limit < 1:
         raise ValueError("Количество результатов должно быть положительным.")
     conditions, params = filters(query)
@@ -100,8 +102,20 @@ def recommend(engine, query: Query, limit=3):
         except RuntimeError as exc:
             notes.append(f"Семантический поиск пропущен. {exc}")
 
-    sql = FIELDS + similarity + " AS similarity" + SOURCE + "WHERE " + " AND ".join(conditions.values())
+    profile = {}
     with engine.connect() as conn:
+        if user_id is not None:
+            if query.recipient in (None, "self"):
+                profile = load_profile(conn, user_id)
+                if not profile:
+                    notes.append("Пока нет личных предпочтений. Подбор по текущему запросу.")
+                if profile.get("disliked"):
+                    conditions["disliked"] = "w.slug <> ALL(CAST(%(disliked)s AS text[]))"
+                    params["disliked"] = profile["disliked"]
+                    notes.append("Вина с личным дизлайком исключены.")
+            else:
+                notes.append("Подбор для другого получателя. Личный профиль отключён.")
+        sql = FIELDS + similarity + " AS similarity" + SOURCE + "WHERE " + " AND ".join(conditions.values())
         rows = conn.exec_driver_sql(sql, {**params, **vector_args}).mappings().all()
         relax = {} if rows else alternatives(conn, conditions, params)
     if vector_args and rows:
@@ -112,7 +126,7 @@ def recommend(engine, query: Query, limit=3):
         notes.append(f"Сочетание «{query.food}» у кандидатов не подтверждено.")
     if not rows and any(key in conditions for key in ("min_price", "max_price", "in_stock")):
         notes.append("Неизвестная цена или наличие не подтверждают соответствие заданному ограничению.")
-    selected = rank(rows, query, limit)
+    selected = rank(rows, query, limit, profile=profile)
     if selected and any(x is not None for x in (query.acidity, query.body, query.tannin_max)):
         if not any(w["taste_profile"] for w in rows):
             notes.append("Вкусовые профили отсутствуют. Проверьте python -m pipeline.enrich")
@@ -153,6 +167,7 @@ def display(query, result):
             print("   " + " · ".join(parts))
         for reason in wine["reasons"]:
             print("   " + reason)
+        print(f"   slug: {wine['slug']}")
         print("   " + wine["source_url"])
 
 
@@ -160,6 +175,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("message", nargs="*", help="запрос на русском языке")
     parser.add_argument("--filters", help="параметры Query в JSON для проверки без разбора через Qwen")
+    parser.add_argument("--user", type=UUID, help="UUID личного профиля")
     parser.add_argument("--limit", type=int, default=3)
     args = parser.parse_args()
     message = " ".join(args.message).strip()
@@ -170,7 +186,7 @@ def main():
 
     try:
         query = Query.model_validate_json(args.filters) if args.filters else parse_query(message)
-        display(query, recommend(engine, query, args.limit))
+        display(query, recommend(engine, query, args.limit, user_id=args.user))
     except (ValueError, RuntimeError, SQLAlchemyError) as exc:
         raise SystemExit(str(exc)[:450]) from None
 

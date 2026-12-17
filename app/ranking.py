@@ -3,6 +3,8 @@ import math
 import re
 from statistics import fmean
 
+from .profile import personal_score
+
 WEIGHTS = {"F": 30, "T": 25, "S": 20, "P": 15, "C": 5, "R": 5}
 
 # Совпадение повода с явным упоминанием в описании даёт небольшой бонус.
@@ -33,7 +35,7 @@ def taste_score(query, features):
     return (fmean(scores) if scores else None), evidence
 
 
-def components(wine, query):
+def components(wine, query, profile=None):
     parts, reasons = {}, []
     if query.food:
         matched = query.food in wine["food_pairings"]
@@ -47,6 +49,11 @@ def components(wine, query):
     similarity = wine["similarity"]
     if similarity is not None and math.isfinite(similarity):
         parts["S"] = max(0.0, min(1.0, similarity))
+    if profile and query.recipient in (None, "self"):
+        score, matches = personal_score(wine, profile)
+        if score is not None:
+            parts["P"] = score
+            reasons.extend(matches)
     occasion = query.occasion or ("подарок" if query.recipient == "gift" else "")
     patterns = [p for p in CONTEXT if re.search(p, occasion, re.I)]
     if patterns:
@@ -60,18 +67,18 @@ def components(wine, query):
     return parts, reasons
 
 
-def rank(wines, query, limit=3):
+def rank(wines, query, limit=3, *, profile=None):
     """Одинаковый знаменатель для кандидатов, неизвестные свойства не считаем совпадением."""
     if limit < 1:
         raise ValueError("Количество результатов должно быть положительным.")
     pool = []
     for wine in wines:
-        parts, reasons = components(wine, query)
+        parts, reasons = components(wine, query, profile)
         pool.append(dict(wine, parts=parts, reasons=reasons))
     active = {k: weight for k, weight in WEIGHTS.items() if any(k in w["parts"] for w in pool)}
     # Средняя оценка группы для пропущенного рейтинга, нейтральное значение для вкуса.
     ratings = [w["parts"]["R"] for w in pool if "R" in w["parts"]]
-    defaults = {"T": 0.5, "S": 0, "R": fmean(ratings) if ratings else 0}
+    defaults = {"P": 0.5, "T": 0.5, "S": 0, "R": fmean(ratings) if ratings else 0}
     total = sum(active.values())
     for wine in pool:
         value = sum(weight * wine["parts"].get(k, defaults.get(k, 0)) for k, weight in active.items())

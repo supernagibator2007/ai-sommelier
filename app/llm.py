@@ -129,6 +129,9 @@ def ask(prompt, text, schema):
 def parse_query(text):
     query = ask(QUERY, text, Query)
     words = " ".join(text.casefold().split())
+    if re.search(r"\b(?:в подарок|на подарок|подарить|для подарка)\b", words):
+        if not re.search(r"\bне (?:в подарок|на подарок|подарить|для подарка)\b", words):
+            query.recipient = "gift"
     # Явные границы в рублях имеют приоритет над ответом модели.
     amount = r"(\d{1,3}(?: \d{3})+|\d{1,9})(?:[,.](\d{1,2}))?"
     end = r"(?: ?(?:рублей|рубля|руб|р)\b| ?₽|(?=$|[,;.!?](?!\d)| (?:к|для|под|из|на|без|только|желательно|в наличии)\b))"

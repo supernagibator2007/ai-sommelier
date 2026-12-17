@@ -20,7 +20,7 @@ URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 
 
 class Schema(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
 class Query(Schema):
@@ -35,10 +35,18 @@ class Query(Schema):
     max_price: float | None = Field(None, ge=0)
     in_stock: bool | None = None
     food: str | None = None
+    food_required: bool | None = False
+    acidity: int | None = Field(None, ge=1, le=5)
+    body: int | None = Field(None, ge=1, le=5)
     recipient: Literal["self", "gift", "group", "other"] | None = None
     occasion: str | None = None
     tannin_max: int | None = Field(None, ge=1, le=5)
     semantic_query: str | None = None
+
+    @field_validator("region", "semantic_query", "occasion")
+    @classmethod
+    def clean_text(cls, value):
+        return " ".join((value or "").split()) or None
 
     @field_validator("food")
     @classmethod
@@ -53,6 +61,8 @@ class Query(Schema):
 
     @model_validator(mode="after")
     def check(self):
+        if self.food_required and not self.food:
+            raise ValueError("Для обязательного сочетания нужна категория блюда")
         if self.min_price is not None and self.max_price is not None and self.min_price > self.max_price:
             raise ValueError("Некорректный диапазон цен")
         if self.region in self.exclude_regions or self.color in self.exclude_colors:
@@ -119,20 +129,29 @@ def ask(prompt, text, schema):
 def parse_query(text):
     query = ask(QUERY, text, Query)
     words = " ".join(text.casefold().split())
-    # Только однозначные пропуски в ответе модели.
-    if query.max_price is None:
-        prices = re.findall(
-            r"\bдо (\d{3,6}|\d{1,3} \d{3})(?: ?(?:рублей|рубля|руб|р)\b| ?₽|(?=$|[,;.!?](?!\d)))", words
-        )
+    # Явные границы в рублях имеют приоритет над ответом модели.
+    amount = r"(\d{1,3}(?: \d{3})+|\d{1,9})(?:[,.](\d{1,2}))?"
+    end = r"(?: ?(?:рублей|рубля|руб|р)\b| ?₽|(?=$|[,;.!?](?!\d)| (?:к|для|под|из|на|без|только|желательно|в наличии)\b))"
+    for field, prefix, suffix in (
+        ("min_price", r"\b(?:от|не дешевле) ", r"(?= до \d)|" + end),
+        ("max_price", r"\b(?:до|не дороже|максимум) ", end),
+    ):
+        prices = re.findall(prefix + amount + "(?:" + suffix + ")", words)
         if len(prices) == 1:
-            price = int(prices[0].replace(" ", ""))
-            if price >= (query.min_price or 0):
-                query.max_price = price
-    if not query.sweetness and not re.search(r"\b(не|без|кроме|исключая)\b", words):
+            whole, fraction = prices[0]
+            setattr(query, field, float(whole.replace(" ", "") + "." + (fraction or "0")))
+    if re.search(r"\b(?:только|обязательно) в наличии\b", words):
+        query.in_stock = True
+    if not query.color:
+        colors = re.findall(r"\b(?:белое|красное|розовое|оранжевое)\b", words)
+        if len(colors) == 1 and not re.search(r"\b(не|без|кроме|исключая)\s+" + colors[0], words):
+            if colors[0] not in query.exclude_colors:
+                query.color = colors[0]
+    if not query.sweetness:
         styles = re.findall(r"\b(?:полусухое|полусладкое|сухое|сладкое|экстра брют|брют)\b", words)
-        if len(styles) == 1:
+        if len(styles) == 1 and not re.search(r"\b(не|без|кроме|исключая)\s+" + styles[0], words):
             query.sweetness = styles[0]
-    return query
+    return Query.model_validate(query.model_dump())
 
 
 # Прямая характеристика в описании имеет приоритет над оценкой модели.

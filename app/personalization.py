@@ -1,9 +1,11 @@
 """Пользователи, история реакций, избранное и вкусовой профиль."""
 import argparse
 import json
+from contextlib import nullcontext
 from uuid import UUID, uuid4
 
-from .profile import build_profile, preference
+from .llm import parse_query
+from .profile import attributes, build_profile, pack_reason, unpack_reason
 
 HISTORY = """
     SELECT f.wine_slug AS slug, f.action, f.reason, f.recipient, f.created_at,
@@ -38,19 +40,26 @@ def load_profile(conn, user_id, *, lock=False):
     return profile
 
 
-def record(engine, user_id, action, slug=None, reason=None, recipient="self"):
+def record(engine, user_id, action, slug=None, reason=None, recipient="self", *, connection=None, traits=None):
     if action not in ACTIONS or recipient not in RECIPIENTS:
         raise ValueError("Неизвестное действие или получатель.")
-    if action == "preference":
-        if slug or not preference(reason):
-            raise ValueError("Укажите одно предпочтение, например «люблю белое» или «не люблю кислое».")
-    elif not slug:
+    if action == "preference" and (slug or not reason or recipient != "self"):
+        raise ValueError("Для личного предпочтения нужен текст без указания вина.")
+    if action != "preference" and not slug:
         raise ValueError("Для этого действия нужен slug вина.")
     favorite = action in ("favorite", "unfavorite")
     if favorite and recipient != "self":
         raise ValueError("Избранное относится только к личному профилю.")
+    if action in ("preference", "dislike", "like") and reason and recipient == "self":
+        if traits is None:
+            traits = parse_query(f"Действие {action}. Извлеки, что желательно и чего избегать "
+                                 f"в будущем подборе с учётом смысла оценки. Текст: {reason}")
+        signals = attributes(traits)
+        if action == "preference" and not signals:
+            raise ValueError("Не удалось определить предпочтение. Уточните, что нравится или чего избегать.")
+        reason = pack_reason(reason, signals)
     user = {"uid": str(UUID(str(user_id)))}
-    with engine.begin() as conn:
+    with (nullcontext(connection) if connection is not None else engine.begin()) as conn:
         # Блокируем только текущего пользователя до сохранения пересчитанного профиля.
         previous = load_profile(conn, user_id, lock=True)
         if slug and action != "unfavorite":
@@ -89,7 +98,11 @@ def inspect_user(engine, user_id, command):
         sql = HISTORY if command == "history" else FAVORITES
         rows = conn.exec_driver_sql(sql, {"uid": str(UUID(str(user_id)))}).mappings().all()
         keys = ("slug", "name", "action", "recipient", "reason", "created_at", "active", "source_url")
-        return [{k: row[k] for k in keys if k in row} for row in rows]
+        result = [{k: row[k] for k in keys if k in row} for row in rows]
+        for item in result:
+            if item.get("reason") and item["recipient"] == "self":
+                item["reason"] = unpack_reason(item["reason"])[0]
+        return result
 
 
 def main():

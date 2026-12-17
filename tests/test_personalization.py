@@ -4,7 +4,8 @@ from uuid import uuid4
 
 from app.llm import Query, parse_query
 from app.personalization import record
-from app.profile import build_profile, personal_score, preference
+from app.profile import (attributes, build_profile, personal_score, legacy_preference as preference,
+                         pack_reason, unpack_reason)
 from app.ranking import rank
 from app.recommend import recommend
 
@@ -63,6 +64,24 @@ class ProfileTests(unittest.TestCase):
                   event("preference", reason="не люблю белое")]
         self.assertEqual(build_profile(events, []), {"color": {"белое": -3}, "sweetness": {"сухое": 3}})
 
+    def test_dynamic_profile_and_original_reason(self):
+        changes = Query(semantic_query="меловая пыль", avoid_query="мармелад", acidity=4)
+        original = "Хочу ощущение мела, яркую свежесть, без мармеладности"
+        encoded = pack_reason(original, attributes(changes))
+        self.assertEqual(unpack_reason(encoded)[0], original)
+        profile = build_profile([event("preference", reason=encoded)], [])
+        self.assertEqual(profile["descriptors"], {"меловая пыль": 3, "мармелад": -3})
+        self.assertEqual(profile["levels"], {"acidity": 3})
+
+    @patch("app.recommend.embed", return_value=[[.2] * 1024])
+    @patch("app.recommend.load_profile", return_value={"descriptors": {"хвоя": 3}})
+    def test_descriptors_only_in_own_search(self, load, embed):
+        engine, _ = database([])
+        recommend(engine, Query(), user_id=uuid4())
+        self.assertIn("хвоя", embed.call_args.args[0][0])
+        recommend(engine, Query(recipient="gift"), user_id=uuid4())
+        embed.assert_called_once()
+
     def test_gift_stored_without_profile_write(self):
         engine = MagicMock()
         execute = engine.begin.return_value.__enter__.return_value.exec_driver_sql
@@ -84,7 +103,8 @@ class ProfileTests(unittest.TestCase):
             record(engine, uuid4(), "like", "a")
         self.assertFalse(any("INSERT" in call.args[0] for call in execute.call_args_list))
 
-    def test_unknown_preference_rejected(self):
+    @patch("app.personalization.parse_query", return_value=Query())
+    def test_unknown_preference_rejected(self, parse):
         with self.assertRaises(ValueError):
             record(None, uuid4(), "preference", reason="не знаю")
         with self.assertRaises(ValueError):
@@ -120,7 +140,7 @@ class ProfileTests(unittest.TestCase):
             self.assertNotIn("P", result[0]["parts"])
             self.assertEqual(result[0]["slug"], "a")
 
-    @patch("app.llm.ask", return_value=Query(recipient="self"))
+    @patch("app.llm.ask", return_value=Query(recipient="gift"))
     def test_gift_in_message(self, ask):
         self.assertEqual(parse_query("Хочу в подарок красное").recipient, "gift")
         ask.return_value = Query()

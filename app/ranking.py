@@ -7,31 +7,41 @@ from .profile import personal_score
 
 WEIGHTS = {"F": 30, "T": 25, "S": 20, "P": 15, "C": 5, "R": 5}
 
-# Совпадение повода с явным упоминанием в описании даёт небольшой бонус.
-CONTEXT = (
-    r"пикник|picnic", r"свидани|романтич|\bdate\b", r"праздни|торжеств|новый год|новогод|celebration",
-    r"ужин|dinner", r"аперитив", r"барбекю|шашлык|грил|bbq", r"подар|gift",
-    r"\bлетн|\bлето\b|summer", r"\bзим|winter", r"\bвесенн|\bвесн|spring", r"осенн|осень|autumn",
-)
 
 
-def taste_score(query, features):
+def intensity(features, field):
+    value = (features.get(field) or {}).get("score")
+    return value if type(value) is int and 1 <= value <= 5 else None
+
+
+def taste_score(query, features, description=None):
     scores, evidence = [], []
-    for field, target in (("acidity", query.acidity), ("body", query.body),
-                          ("tannin_intensity", query.tannin_max)):
+    for field, target in (("tannin_intensity", query.tannin_min or query.tannin_max),
+                          ("acidity", query.acidity), ("body", query.body)):
         if target is None:
             continue
-        level = features.get(field) or {}
-        value = level.get("score")
-        if type(value) is not int or not 1 <= value <= 5:
+        value = intensity(features, field)
+        if value is None:
+            if field == "tannin_intensity":
+                evidence.append("В описании нет оценки терпкости.")
             continue
+        level = features[field]
         if field == "tannin_intensity":
-            distance = 0 if value <= target else min(4, 2 + value - target)
+            low, high = query.tannin_min or 1, query.tannin_max or 5
+            gap = max(low - value, value - high, 0)
+            distance = 0 if not gap else min(4, 2 + gap)
         else:
             distance = abs(value - target)
         scores.append(1 - distance / 4)
-        if level.get("evidence"):
-            evidence.append(level["evidence"])
+        if field == "tannin_intensity":
+            quote = level.get("evidence") or ""
+            # В старых профилях цитата могла заканчиваться на «танинной».
+            if re.search(r"\bтан{1,2}инн(?:ой|ая|ую)$", quote, re.I):
+                full = re.search(re.escape(quote) + r"\s+(?:структур|терпкост)\w+", description or "", re.I)
+                quote = full[0] if full else ""
+            evidence.append(f"Терпкость {value}/5" + (f" — «{quote}»" if quote else ""))
+        elif level.get("evidence"):
+            evidence.append(f"В описании «{level['evidence']}»")
     return (fmean(scores) if scores else None), evidence
 
 
@@ -42,10 +52,10 @@ def components(wine, query, profile=None):
         parts["F"] = float(matched)
         reasons.append(f"Сочетание «{query.food}» " + ("есть в карточке" if matched else "не указано"))
     features = (wine["taste_profile"] or {}).get("features") or {}
-    taste, evidence = taste_score(query, features)
+    taste, evidence = taste_score(query, features, wine.get("description"))
+    reasons.extend(evidence)
     if taste is not None:
         parts["T"] = taste
-        reasons.extend(f"В описании «{item}»" for item in evidence)
     similarity = wine["similarity"]
     if similarity is not None and math.isfinite(similarity):
         parts["S"] = max(0.0, min(1.0, similarity))
@@ -55,9 +65,8 @@ def components(wine, query, profile=None):
             parts["P"] = score
             reasons.extend(matches)
     occasion = query.occasion or ("подарок" if query.recipient == "gift" else "")
-    patterns = [p for p in CONTEXT if re.search(p, occasion, re.I)]
-    if patterns:
-        matched = any(re.search(p, wine["description"] or "", re.I) for p in patterns)
+    if occasion:
+        matched = occasion.casefold() in (wine["description"] or "").casefold()
         parts["C"] = float(matched)
         if matched:
             reasons.append("В описании упоминается похожий повод или сезон")
@@ -65,6 +74,13 @@ def components(wine, query, profile=None):
     if ratings:
         parts["R"] = fmean(ratings) / 5
     return parts, reasons
+
+
+def final_score(wine):
+    """Баллы с поправкой на уже выбранные вина, в том числе для старых карточек."""
+    if wine["score"] is None:
+        return None
+    return round(wine["score"] - wine["penalty"], 2)
 
 
 def rank(wines, query, limit=3, *, profile=None):
@@ -92,7 +108,7 @@ def rank(wines, query, limit=3, *, profile=None):
             if grapes.intersection(wine["grape_varieties"]):
                 penalty += 1
             wine["penalty"] = penalty
-        best = min(pool, key=lambda w: (w["penalty"] - (w["score"] or 0),
+        best = min(pool, key=lambda w: (-final_score(w) if w["score"] is not None else w["penalty"],
                                          -len(w["parts"]), w["slug"]))
         selected.append(best)
         wineries.add(best["winery"])

@@ -1,3 +1,4 @@
+import io
 import json
 import unittest
 from decimal import Decimal
@@ -5,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from app.llm import Query, parse_query
 from app.ranking import components, rank
-from app.recommend import filters, recommend
+from app.recommend import display, filters, recommend, score_label
 
 
 def wine(slug="a", **fields):
@@ -28,18 +29,60 @@ def database(rows):
 
 class FilteringTests(unittest.TestCase):
     @patch("app.llm.ask")
-    def test_explicit_bounds_override_model(self, ask):
-        ask.return_value = Query(max_price=3000)
-        q = parse_query("Красное сухое от 900 до 1 500,50 ₽ к стейку, только в наличии")
-        self.assertEqual((q.min_price, q.max_price, q.in_stock), (900, 1500.5, True))
-        self.assertEqual((q.color, q.sweetness), ("красное", "сухое"))
+    def test_tannin_direction_in_complex_request(self, ask):
+        ask.return_value = Query(tannin_min=4, color="красное", sweetness="сухое", max_price=1500)
+        query = parse_query("Красное сухое до 1500 рублей, побольше терпкости")
+        self.assertEqual((query.color, query.sweetness, query.max_price), ("красное", "сухое", 1500))
+        self.assertEqual((query.tannin_min, query.tannin_max), (4, None))
         ask.return_value = Query()
-        self.assertEqual(parse_query("от 1100 до 1800 к рыбе").max_price, 1800)
-
-    @patch("app.llm.ask", return_value=Query())
-    def test_invalid_budget(self, ask):
+        self.assertIsNone(parse_query("К стейку до 1500 рублей").tannin_min)
         with self.assertRaises(ValueError):
-            parse_query("от 1500 до 1100 рублей")
+            Query(tannin_min=4, tannin_max=2)
+
+    @patch("app.llm.ask")
+    def test_only_in_stock_does_not_require_food(self, ask):
+        ask.return_value = Query(food="Мясо и стейки", color="красное", sweetness="сухое",
+                                 max_price=1500, in_stock=True, food_required=False)
+        q = parse_query("Красное сухое до 1500 рублей к стейку, только в наличии")
+        self.assertIs(q.food_required, False)
+        self.assertEqual(q.food, "Мясо и стейки")
+        self.assertEqual(filters(q)[1], {"color": "красное", "sweetness": "сухое",
+                                        "max_price": Decimal("1500"), "in_stock": True})
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            display(q, {"notes": [], "count": 0, "relax": {}})
+        params = json.loads(stdout.getvalue().splitlines()[0].split(" ", 1)[1])
+        self.assertIs(params["food_required"], False)
+        self.assertIs(params["in_stock"], True)
+
+    @patch("app.llm.ask")
+    def test_model_controls_pairing_without_word_matching(self, ask):
+        for required in (True, False):
+            ask.return_value = Query(food="Мясо и стейки", food_required=required)
+            result = parse_query("Для меня важна гармония с рибаем")
+            self.assertEqual("food" in filters(result)[0], required)
+        self.assertEqual(ask.call_count, 2)
+
+    @patch("app.llm.ask")
+    def test_model_supplies_normalized_limits(self, ask):
+        ask.return_value = Query(min_price=900, max_price=1500.5, in_stock=True)
+        q = parse_query("Примерно от девяти сотен до полутора тысяч с полтинником, в продаже")
+        self.assertEqual((q.min_price, q.max_price, q.in_stock), (900, 1500.5, True))
+
+    def test_invalid_budget(self):
+        with self.assertRaises(ValueError):
+            Query(min_price=1500, max_price=1100)
+
+    @patch("app.recommend.embed", return_value=[[0.2] * 1024, [0.7] * 1024])
+    def test_open_vocabulary_and_negative_vector(self, embed):
+        engine, execute = database([])
+        recommend(engine, Query(semantic_query="мокрый сланец", avoid_query="смола"))
+        pos, neg = embed.call_args.args[0]
+        self.assertIn("мокрый сланец", pos)
+        self.assertIn("смола", neg)
+        sql, params = execute.call_args.args
+        self.assertIn("1 - (w.embedding <=> CAST(%(vector)s", sql)
+        self.assertIn("+ (w.embedding <=> CAST(%(avoid)s", sql)
+        self.assertEqual(json.loads(params["avoid"])[0], .7)
 
     def test_validation(self):
         for args in (dict(acidity=6), dict(body=0), dict(food_required=True),
@@ -111,6 +154,28 @@ class FilteringTests(unittest.TestCase):
 
 
 class RankingTests(unittest.TestCase):
+    def test_tannin_min_prefers_evidence_and_reports_coverage(self):
+        rows = [wine("a", taste_profile=profile(tannin_intensity=3)),
+                wine("b"), wine("c", taste_profile=profile(tannin_intensity=4))]
+        engine, _ = database(rows)
+        result = recommend(engine, Query(tannin_min=4))
+        self.assertEqual(result["count"], 3)
+        self.assertEqual([r["slug"] for r in result["wines"]], ["c", "b", "a"])
+        self.assertIn("Терпкость 4/5", result["wines"][0]["reasons"][0])
+        self.assertIn("нет оценки терпкости", result["wines"][1]["reasons"][0])
+        self.assertIn("Оценка есть у 2 из 3", result["notes"][0])
+        self.assertIn("по терпкости — 1", result["notes"][0])
+
+    def test_final_scores_follow_selection_order(self):
+        rows = [wine("a", similarity=.8084, grape_varieties=["Каберне Совиньон"]),
+                wine("b", similarity=.7949, grape_varieties=["Марселан"]),
+                wine("c", similarity=.8032, grape_varieties=["Каберне Совиньон", "Мерло"])]
+        results = rank(rows, Query())
+        self.assertEqual([r["slug"] for r in results], ["a", "b", "c"])
+        self.assertEqual([score_label(w) for w in results],
+                         ["Итог 80.84/100", "Итог 79.49/100", "Итог 79.32/100 (80.32 − 1 за повтор)"])
+        self.assertEqual(score_label(rank([wine()], Query())[0]), "нет данных для оценки")
+
     def test_weights_and_renormalization(self):
         row = wine(food_pairings=["Сыры"], similarity=0.6, user_rating=4, guide_rating=5)
         score = rank([row], Query(food="Сыры", semantic_query="ягоды"))[0]["score"]

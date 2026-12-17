@@ -1,4 +1,5 @@
 """Расчёт личных предпочтений по истории собственных оценок."""
+import json
 import math
 import re
 from collections import defaultdict
@@ -8,8 +9,8 @@ COLORS = ("белое", "красное", "розовое", "оранжевое"
 STYLES = ("сухое", "полусухое", "полусладкое", "сладкое", "экстра брют", "брют")
 
 
-def preference(text, *, dislike=False):
-    """Одно направление на фразу. Неизвестную причину сохраняем только в истории."""
+def legacy_preference(text, *, dislike=False):
+    """Только старые записи без сохранённого разбора. Новые реплики сюда не поступают."""
     text = " ".join((text or "").casefold().replace("ё", "е").split())
     negative = dislike or bool(re.search(r"\b(?:не люблю|не нравится|избегаю|без|слишком)\b", text))
     sign = -1 if negative else 1
@@ -32,6 +33,48 @@ def preference(text, *, dislike=False):
     return signals
 
 
+def attributes(query):
+    """Перевод уже разобранных моделью предпочтений в сигналы для ранжирования."""
+    result = {}
+    for axis in ("color", "sweetness", "region"):
+        label = getattr(query, axis)
+        if label:
+            result[axis, label] = 1
+    for grape in query.grapes:
+        result["grapes", grape] = 1
+    for axis, labels in (("color", query.exclude_colors), ("region", query.exclude_regions),
+                         ("grapes", query.exclude_grapes)):
+        for label in labels:
+            result[axis, label] = -1
+    for axis, value in (("acidity", query.acidity), ("body", query.body),
+                        ("tannin_intensity", query.tannin_min or query.tannin_max)):
+        if value is not None and value != 3:
+            result["levels", axis] = 1 if value > 3 else -1
+    for text, direction in ((query.semantic_query, 1), (query.avoid_query, -1)):
+        if text:
+            result["descriptors", text] = direction
+    return result
+
+
+_REASON_PREFIX = '{"v": 1,'
+
+
+def pack_reason(text, signals):
+    """Версионированное содержимое feedback.reason без изменения схемы PostgreSQL."""
+    return json.dumps({"v": 1, "text": text, "traits": [[a, b, d] for (a, b), d in signals.items()]},
+                      ensure_ascii=False)
+
+
+def unpack_reason(text, *, dislike=False):
+    if text and text.startswith(_REASON_PREFIX):
+        try:
+            row = json.loads(text)
+            return row["text"], {(a, b): d for a, b, d in row["traits"]}
+        except (ValueError, KeyError, TypeError):
+            pass
+    return text, legacy_preference(text, dislike=dislike)
+
+
 def levels(wine):
     features = (wine.get("taste_profile") or {}).get("features") or {}
     for axis in AXES:
@@ -48,7 +91,7 @@ def build_profile(events, favorites):
             continue
         action = event["action"]
         if action == "preference":
-            explicit.update(preference(event["reason"]))
+            explicit.update(unpack_reason(event["reason"])[1])
         elif action == "view":
             views[event["slug"]] = event
         elif action in ("like", "dislike"):
@@ -60,9 +103,12 @@ def build_profile(events, favorites):
         action = reactions.get(slug, {}).get("action")
         if action == "dislike":
             disliked.append(slug)
-            for key, sign in preference(wine["reason"], dislike=True).items():
+            for key, sign in unpack_reason(wine["reason"], dislike=True)[1].items():
                 signals[key] += 2 * sign
             continue
+        if action == "like" and (wine.get("reason") or "").startswith(_REASON_PREFIX):
+            for key, sign in unpack_reason(wine["reason"])[1].items():
+                signals[key] += sign
         weight = 1 if action == "like" else 0.7 if slug in saved else 0.1
         for key in ("color", "sweetness", "region"):
             signals[(key, wine[key])] += weight

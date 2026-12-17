@@ -10,7 +10,7 @@ import requests
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .prompts import QUERY, TASTE
+from .prompts import DIALOGUE, NUMBERED_TURN, QUERY, TASTE
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -40,10 +40,12 @@ class Query(Schema):
     body: int | None = Field(None, ge=1, le=5)
     recipient: Literal["self", "gift", "group", "other"] | None = None
     occasion: str | None = None
+    tannin_min: int | None = Field(None, ge=1, le=5)
     tannin_max: int | None = Field(None, ge=1, le=5)
-    semantic_query: str | None = None
+    semantic_query: str | None = Field(None, max_length=1000)
+    avoid_query: str | None = Field(None, max_length=1000)
 
-    @field_validator("region", "semantic_query", "occasion")
+    @field_validator("region", "semantic_query", "avoid_query", "occasion")
     @classmethod
     def clean_text(cls, value):
         return " ".join((value or "").split()) or None
@@ -65,9 +67,44 @@ class Query(Schema):
             raise ValueError("Для обязательного сочетания нужна категория блюда")
         if self.min_price is not None and self.max_price is not None and self.min_price > self.max_price:
             raise ValueError("Некорректный диапазон цен")
+        if self.tannin_min is not None and self.tannin_max is not None and self.tannin_min > self.tannin_max:
+            raise ValueError("Некорректный диапазон интенсивности танинов")
         if self.region in self.exclude_regions or self.color in self.exclude_colors:
             raise ValueError("Противоречивые условия")
         return self
+
+
+class NumberedTurn(Schema):
+    """Уточнение по списку. Здесь модель не может назначать фильтры."""
+    action: Literal["explain", "compare", "more", "similar", "clarify", "other"]
+    refs: list[int] = Field(default_factory=list, max_length=10)
+    limit: int | None = Field(None, ge=1)
+
+
+class Decision(Schema):
+    """Модель возвращает намерение и только изменения текущего подбора."""
+    action: Literal[
+        "update", "choose", "cheaper", "more", "similar", "explain", "compare",
+        "like", "dislike", "favorite", "unfavorite", "preference", "resolve",
+        "reset", "help", "clarify", "out_of_scope", "cancel",
+    ]
+    refs: list[int] = Field(default_factory=list, max_length=10)
+    limit: int | None = Field(None, ge=1)
+    changes: Query = Field(default_factory=Query)
+    clear: list[str] = Field(default_factory=list, max_length=len(Query.model_fields))
+    question: str | None = Field(None, max_length=250)
+
+    @field_validator("clear")
+    @classmethod
+    def valid_keys(cls, keys):
+        if set(keys) - Query.model_fields.keys():
+            raise ValueError("Можно снять только существующие поля Query")
+        return keys
+
+    @field_validator("refs")
+    @classmethod
+    def unique_refs(cls, refs):
+        return list(dict.fromkeys(refs))
 
 
 class Level(Schema):
@@ -97,15 +134,32 @@ def foods():
 
 def ask(prompt, text, schema):
     fmt = schema.model_json_schema()
-    if schema is Query:
-        fmt["properties"]["food"] = {"anyOf": [
+    # В грамматике Ollama явно отделяем размер выдачи от цены и номера.
+    if schema in (Decision, NumberedTurn):
+        fmt["required"].append("limit")
+    if schema is NumberedTurn:
+        fmt["required"].append("refs")
+    if schema is Decision:
+        fmt["properties"]["clear"]["items"]["enum"] = list(Query.model_fields)
+    if schema in (Query, Decision):
+        fields = fmt["$defs"]["Query"] if schema is Decision else fmt
+        fields["properties"]["food"] = {"anyOf": [
             {"type": "string", "enum": foods()}, {"type": "null"}
         ]}
-    prompt += "\nСхема ответа JSON\n" + json.dumps(fmt, ensure_ascii=False, separators=(",", ":"))
+    # Схема задаёт грамматику Ollama. В сообщении убираем служебные заголовки.
+    def compact(node):
+        if isinstance(node, dict):
+            return {k: compact(v) for k, v in node.items() if k not in ("title", "default")}
+        if isinstance(node, list):
+            return [compact(v) for v in node]
+        return node
+
+    prompt += "\nСхема ответа JSON\n" + json.dumps(compact(fmt), ensure_ascii=False, separators=(",", ":"))
     payload = {
         "model": MODEL, "stream": False, "format": fmt,
         "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": text}],
-        "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 900},
+        "options": {"temperature": 0, "num_ctx": 8192 if schema in (Decision, NumberedTurn) else 4096,
+                    "num_predict": 900},
     }
     for attempt in range(2):
         try:
@@ -122,39 +176,57 @@ def ask(prompt, text, schema):
         except ValidationError as exc:
             if attempt:
                 raise
+            error = exc.errors(include_input=False)[0]
+            payload["messages"].append({"role": "assistant", "content":
+                                        data.get("message", {}).get("content", "")[:2000]})
             payload["messages"].append({"role": "user", "content":
-                "Исправь JSON. " + str(exc.errors(include_input=False)[0]["msg"])})
+                f"Исправь JSON. Поле {error['loc']}. {error['msg']}"})
 
 
 def parse_query(text):
-    query = ask(QUERY, text, Query)
-    words = " ".join(text.casefold().split())
-    if re.search(r"\b(?:в подарок|на подарок|подарить|для подарка)\b", words):
-        if not re.search(r"\bне (?:в подарок|на подарок|подарить|для подарка)\b", words):
-            query.recipient = "gift"
-    # Явные границы в рублях имеют приоритет над ответом модели.
-    amount = r"(\d{1,3}(?: \d{3})+|\d{1,9})(?:[,.](\d{1,2}))?"
-    end = r"(?: ?(?:рублей|рубля|руб|р)\b| ?₽|(?=$|[,;.!?](?!\d)| (?:к|для|под|из|на|без|только|желательно|в наличии)\b))"
-    for field, prefix, suffix in (
-        ("min_price", r"\b(?:от|не дешевле) ", r"(?= до \d)|" + end),
-        ("max_price", r"\b(?:до|не дороже|максимум) ", end),
-    ):
-        prices = re.findall(prefix + amount + "(?:" + suffix + ")", words)
-        if len(prices) == 1:
-            whole, fraction = prices[0]
-            setattr(query, field, float(whole.replace(" ", "") + "." + (fraction or "0")))
-    if re.search(r"\b(?:только|обязательно) в наличии\b", words):
-        query.in_stock = True
-    if not query.color:
-        colors = re.findall(r"\b(?:белое|красное|розовое|оранжевое)\b", words)
-        if len(colors) == 1 and not re.search(r"\b(не|без|кроме|исключая)\s+" + colors[0], words):
-            if colors[0] not in query.exclude_colors:
-                query.color = colors[0]
-    if not query.sweetness:
-        styles = re.findall(r"\b(?:полусухое|полусладкое|сухое|сладкое|экстра брют|брют)\b", words)
-        if len(styles) == 1 and not re.search(r"\b(не|без|кроме|исключая)\s+" + styles[0], words):
-            query.sweetness = styles[0]
-    return Query.model_validate(query.model_dump())
+    """Разовый запрос. Проверка структуры и диапазонов выполняется в Query."""
+    return ask(QUERY, text, Query)
+
+
+def card_context(current):
+    """Сокращаем длинные списки только в промпте. В чате остаются все карточки."""
+    for fields in (("name", "winery", "color", "sweetness", "price", "region", "grape_varieties", "reasons"),
+                   ("name", "winery", "price"), ("name",)):
+        cards = []
+        for index, wine in enumerate(current, 1):
+            info = {k: wine[k] for k in fields if wine.get(k) is not None}
+            cards.append({"number": index, **info})
+        if len(json.dumps(cards, ensure_ascii=False)) <= 6500:
+            return cards
+    return []
+
+
+def interpret(message, state):
+    """Передаём только контекст текущего чата, без UUID, SQL и векторов."""
+    current = state.get("cards", [])
+    # Модель различает ссылки, количество и прочие числа без списка блюд и фильтров.
+    numbers = re.findall(r"[+-]?\d+(?:[.,]\d+)?", message)
+    if current and numbers and not state.get("pending") and not state.get("last_question"):
+        request = {"card_count": len(current), "message": message}
+        choice = ask(NUMBERED_TURN, json.dumps(request, ensure_ascii=False), NumberedTurn)
+        if choice.action == "more":
+            # Если Qwen пропустила размер страницы или записала его в refs,
+            # можно восстановить одно явно указанное количество.
+            limit = choice.limit
+            if limit is None and len(numbers) == 1:
+                amount = numbers[0].lstrip("+")
+                if not amount.isdecimal() or int(amount) < 1:
+                    return Decision(action="clarify", question="Сколько вин показать? Укажите целое число от 1.")
+                limit = int(amount)
+            return Decision(action="more", limit=limit)
+        if choice.action != "other":
+            return Decision.model_validate(choice.model_dump())
+    context = {
+        "filters": state.get("filters", {}), "cards": card_context(current), "card_count": len(current),
+        "pending": state.get("pending"), "last_question": state.get("last_question"),
+        "relax_options": state.get("options", {}), "message": message,
+    }
+    return ask(DIALOGUE, json.dumps(context, ensure_ascii=False, separators=(",", ":")), Decision)
 
 
 # Прямая характеристика в описании имеет приоритет над оценкой модели.

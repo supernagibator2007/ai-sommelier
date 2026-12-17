@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 from pydantic import ValidationError
@@ -51,7 +52,8 @@ class ModelTests(unittest.TestCase):
             ("Красное сухое до 1500 рублей к стейку", "мясо и стейки", "Мясо и стейки"),
             ("Хочу вино к курице", " блюда  из птицы ", "Блюда из птицы"),
         ]:
-            post.return_value.json.return_value = {"message": {"content": '{"food":"' + raw + '"}'}}
+            parsed = {"food": raw, "max_price": 1500 if expected == "Мясо и стейки" else None}
+            post.return_value.json.return_value = {"message": {"content": json.dumps(parsed)}}
             query = parse_query(phrase)
             self.assertEqual(query.food, expected)
             self.assertEqual(query.max_price, 1500 if "стейку" in phrase else None)
@@ -61,7 +63,7 @@ class ModelTests(unittest.TestCase):
 
     @patch("app.llm.ask")
     def test_gift(self, ask):
-        ask.return_value = Query(recipient="gift")
+        ask.return_value = Query(recipient="gift", max_price=2000, sweetness="полусухое")
         query = parse_query("В подарок папе до 2000, он любит полусухое")
         self.assertEqual((query.recipient, query.max_price, query.sweetness, query.color),
                          ("gift", 2000, "полусухое", None))

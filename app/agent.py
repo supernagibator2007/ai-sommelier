@@ -35,19 +35,20 @@ def _context(conn, ids, *, lock=False):
     return state
 
 
-def history(engine, user_id, chat_id):
+def history(engine, user_id, chat_id, *, with_context=False):
     ids = {"uid": str(user_id), "cid": str(chat_id)}
     with engine.connect() as conn:
-        _context(conn, ids)
+        state = _context(conn, ids, lock=with_context)
         rows = conn.exec_driver_sql("""
-            SELECT m.role, m.content, m.recommendations, m.created_at FROM messages m
+            SELECT m.id, m.role, m.content, m.recommendations, m.created_at FROM messages m
             JOIN conversations c ON c.id = m.conversation_id
             WHERE c.id = %(cid)s AND c.user_id = %(uid)s ORDER BY m.id
         """, ids).mappings().all()
-        return [dict(row) for row in rows]
+        messages = [dict(row) for row in rows]
+        return (state, messages) if with_context else messages
 
 
-def chat(engine, user_id, chat_id, message):
+def chat(engine, user_id, chat_id, message, *, control=None):
     """Запись пары сообщений, контекста и возможной реакции в одной транзакции."""
     message = message.strip()
     if not message or len(message) > 2000:
@@ -55,7 +56,9 @@ def chat(engine, user_id, chat_id, message):
     ids = {"uid": str(user_id), "cid": str(chat_id)}
     with engine.begin() as conn:
         state = _context(conn, ids, lock=True)
-        updated, answer, cards = turn(engine, conn, user_id, state, message)
+        # Кнопка ссылается на конкретный ответ. Проверяем его под блокировкой чата.
+        plan = control(conn, state) if control else None
+        updated, answer, cards = turn(engine, conn, user_id, state, message, plan=plan)
         conn.exec_driver_sql("""
             UPDATE conversations SET context = CAST(%(state)s AS jsonb), updated_at = now(),
                 title = CASE WHEN title = 'Новый диалог' THEN %(title)s ELSE title END

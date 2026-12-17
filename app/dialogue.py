@@ -108,7 +108,7 @@ def cheaper(query, cards):
     return Query.model_validate({**query.model_dump(), "max_price": float(ceiling)})
 
 
-def turn(engine, conn, user_id, context, message):
+def turn(engine, conn, user_id, context, message, *, plan=None):
     state = dict(context)
     cards = state.get("cards", [])
     previous = state.get("filters", {})
@@ -120,7 +120,8 @@ def turn(engine, conn, user_id, context, message):
     # Локальные команды интерфейса доступны и без работающей модели.
     commands = {"/reset": "reset", "/help": "help"}
     command = commands.get(message.strip())
-    plan = Decision(action=command) if command else interpret(message, state)
+    if plan is None:
+        plan = Decision(action=command) if command else interpret(message, state)
     action, refs = plan.action, plan.refs
     if action == "help":
         return reply("Опишите пожелания своими словами. Можно уточнять вкус, менять условия, "
@@ -232,7 +233,7 @@ def turn(engine, conn, user_id, context, message):
         seen = state.get("seen") or [w["slug"] for w in cards]
     result = recommend(engine, query, limit=limit or 3, user_id=user_id, connection=conn,
                        exclude=seen, similar_to=anchor)
-    wines = [snapshot(w) for w in result["wines"]]
+    wines = [dict(snapshot(w), recipient=query.recipient or "self") for w in result["wines"]]
     notes = list(result["notes"])
     if not wines and (more or similar):
         return reply("Других вариантов по этим условиям нет. Последняя подборка сохранена.")

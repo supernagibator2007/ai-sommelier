@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Сомелье · Подбор российских вин</title>
+<link rel="icon" href="/static/vineyard.svg">
+<link rel="stylesheet" href="/static/style.css">
+<script defer src="/static/app.js"></script>
+</head>
+<body>
+<svg aria-hidden="true" style="display:none" xmlns="http://www.w3.org/2000/svg">
+ <symbol id="glass" viewBox="0 0 24 24"><path d="M6 2h12l1 6a7 7 0 0 1-14 0zM12 15v7m-5 0h10M5 8c6-3 8 3 14 0"/></symbol>
+ <symbol id="heart" viewBox="0 0 24 24"><path d="M20 5c-2-2-6-2-8 1C6-1-2 7 4 14l8 7 8-7c3-3 3-7 0-9Z"/></symbol>
+ <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+ <symbol id="person" viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+ <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 21V3m-7 7 7-7 7 7"/></symbol>
+ <symbol id="bars" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+ <symbol id="like" viewBox="0 0 24 24"><path d="M7 10H3v11h4zm0 10 3 1h7q2 0 3-2l2-7q0-2-2-2h-6l1-4q0-4-3-4l-2 5-3 3Z"/></symbol>
+</svg>
+<section id="gate">
+  <img class="scene" src="/static/vineyard.svg" alt="">
+  <h1>Сомелье</h1>
+  <p>Персональный подбор российских вин<br>из каталога «Своё Вино»</p>
+  <button class="primary" id="accept">Мне есть 18 лет · Войти</button>
+  <button id="decline">Мне нет 18 лет</button>
+  <p id="gateInfo" role="status"></p>
+</section>
+<div id="shell" hidden>
+ <button id="shade" aria-label="Закрыть меню"></button>
+ <aside>
+  <div class="brand"><svg><use href="#glass"/></svg>Сомелье</div>
+  <button id="new" class="primary"><svg><use href="#plus"/></svg>Новый диалог</button>
+  <nav>
+   <button id="saved"><svg><use href="#heart"/></svg>Избранное <span id="count"></span></button>
+   <button id="profile"><svg><use href="#person"/></svg>Мой вкус</button>
+  </nav>
+  <h4>История диалогов</h4>
+  <div id="history"></div>
+  <div class="foot"><span>18+</span> Своё Вино</div>
+ </aside>
+ <main>
+  <header><button id="menu" aria-label="Меню"><svg><use href="#bars"/></svg></button>
+   <span id="title"></span><button id="reset" hidden>Сбросить условия</button>
+  </header>
+  <div id="surface">
+   <div id="feed"></div>
+   <section id="welcome">
+    <img class="scene" src="/static/vineyard.svg" alt="">
+    <h1>Какое вино ищете?</h1>
+    <p>Расскажите о блюде, вкусе или бюджете</p>
+   </section>
+   <section id="compose">
+    <form id="form">
+     <textarea id="text" rows="2" maxlength="2000" aria-label="Сообщение" placeholder="Например, красное сухое к стейку до 1 500 ₽"></textarea>
+     <button class="primary" type="submit" aria-label="Отправить"><svg><use href="#arrow"/></svg></button>
+    </form>
+    <div id="ideas"><button>К ужину</button><button>В подарок</button><button>По вкусу</button></div>
+    <small>Данные о винах из каталога «Своё Вино»</small>
+   </section>
+  </div>
+ </main>
+</div>
+<div id="notice" hidden role="alert"></div>
+<dialog id="modal"><form id="details"><h2 id="heading"></h2>
+ <label id="label" for="value"></label><input maxlength="500" id="value" autocomplete="off">
+ <div class="row"><button type="button" id="cancel">Отмена</button><button class="primary" id="confirm">Сохранить</button></div>
+</form></dialog>
+</body></html>

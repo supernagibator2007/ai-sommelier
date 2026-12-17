@@ -1,49 +1,16 @@
-# Python
 __pycache__/
 *.py[cod]
-*.egg-info/
-.pytest_cache/
-.ruff_cache/
-.coverage
-
-# Virtual environments
 .venv/
-venv/
-env/
-
-# Environment variables
 .env
 .env.*
-!.env.example
-
-# IDE
-.idea/
-.vscode/
-
-# macOS
 .DS_Store
-
-# Jupyter
-.ipynb_checkpoints/
-
-# Logs
-*.log
-
-# Data
+.vscode/
+.idea/
+.pytest_cache/
 data/*
 !data/wines.json
+!.env.example
 !data/wines_clean.json
-
-# CSV imports
 *.csv
 !docs/offers.example.csv
-!offers_test.csv
-
-# Temporary files
-*.tmp
-*.part
-
-# PostgreSQL
-pgdata/
-*.dump
-*.backup
+!data/offers_test.csv
